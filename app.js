@@ -4186,3 +4186,503 @@ service cloud.firestore {
       renderAll();
       initBackend();
     })();
+
+
+/* =========================================================================
+   patch.js — load AFTER app.js:  <script src="app.js"></script><script src="patch.js"></script>
+   Every feature is wrapped in safe(); if one fails the rest keep working.
+   ========================================================================= */
+(function () {
+  const safe = (name, fn) => { try { fn(); } catch (e) { console.warn('patch:' + name, e); } };
+  const esc = s => escapeHtml(s);
+
+  /* ---------- icons, strings, css ---------- */
+  safe('assets', () => {
+    Object.assign(ICONS, {
+      calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+      alert: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
+      pencil: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'
+    });
+    Object.assign(I18N.sr, {
+      overdueTip: 'Kasni — rok je prošao, a zadatak nije gotov', renameTitle: 'Preimenuj', colorTitle: 'Promeni boju', renamePrompt: 'Novi naziv:',
+      helpBtn: 'Uputstvo', helpGotIt: 'Razumem', helpTitleStudent: 'Dobrodošli — kratko uputstvo', helpTitleProf: 'Dobrodošli — kratko uputstvo za profesore',
+      projectSettings: 'Podešavanja projekta', daysTip: 'Zakazani dani',
+      goPrivateConfirm: 'Projekat postaje privatan: samo vi ćete ga videti. Nastaviti?',
+      nowPrivateToast: 'Projekat je privatan — vidite ga samo vi.',
+      projectNowPrivateToast: 'Projekat više nije dostupan.',
+      noPublicProjects: 'Nema projekata.'
+    });
+    Object.assign(I18N.en, {
+      overdueTip: 'Overdue — the date has passed and the task is not done', renameTitle: 'Rename', colorTitle: 'Change color', renamePrompt: 'New name:',
+      helpBtn: 'Help', helpGotIt: 'Got it', helpTitleStudent: 'Welcome — quick guide', helpTitleProf: 'Welcome — quick guide for professors',
+      projectSettings: 'Project settings', daysTip: 'Scheduled days',
+      goPrivateConfirm: 'The project becomes private: only you can see it. Continue?',
+      nowPrivateToast: 'Project is private — only you can see it.',
+      projectNowPrivateToast: 'This project is no longer available.',
+      noPublicProjects: 'No projects.'
+    });
+    const st = document.createElement('style');
+    st.id = 'patch-css';
+    st.textContent = `
+      .overdue-mark { display:inline-flex; align-items:center; justify-content:center; width:15px; height:15px; margin-right:4px; border-radius:50%; background:#fff; color:#dc2626; vertical-align:middle; flex-shrink:0 }
+      .overdue-mark .ic { width:11px; height:11px; stroke-width:2.6 }
+      .merged-bar.overdue { box-shadow: 0 0 0 2px rgba(239,68,68,.9), 0 2px 6px rgba(0,0,0,.35) }
+      .todo-group.overdue .todo-row { background: rgba(239,68,68,.10) }
+      .todo-group.overdue .todo-group-title { display:flex; align-items:center; gap:6px }
+      .todo-row .ic-alert { color:#f87171 }
+      .btn-edit { opacity:.55 } .btn-edit:hover { opacity:1; background:var(--accent-soft) }
+      .btn-edit .ic { width:12px; height:12px }
+      .color-dot.pick { cursor:pointer } .color-dot.pick:hover { outline:2px solid var(--text-secondary); outline-offset:1px }
+      #task-detail-modal .modal-header { position:relative }
+      #td-cal-btn { display:inline-flex; align-items:center; gap:6px }
+      #td-days-pop { position:absolute; right:0; top:100%; z-index:30; width:min(340px,92vw); background:var(--bg-card); border:1px solid var(--border-strong); border-radius:var(--radius-md); box-shadow:0 14px 34px rgba(0,0,0,.55); padding:12px; margin-top:6px }
+      .dots-menu button.neutral { color:var(--text-primary) } .dots-menu button.neutral:hover { background:var(--bg-hover) }
+      .tile-cog { margin-left:auto; flex-shrink:0 }
+      details.dots > summary.btn { padding:4px 7px }
+      .help-step { display:flex; gap:10px; margin-bottom:12px }
+      .help-num { width:22px; height:22px; border-radius:50%; background:var(--accent-soft); color:#c7d2fe; font-size:11px; font-weight:700; display:flex; align-items:center; justify-content:center; flex-shrink:0 }
+      .help-step strong { display:block; font-size:13px; margin-bottom:2px }
+      .help-step span.txt { font-size:12px; color:var(--text-secondary); line-height:1.5 }
+    `;
+    document.head.appendChild(st);
+  });
+
+  /* ---------- date logic: auto "U toku", overdue ---------- */
+  const todayCol = proj => dateToColIndex(proj, new Date());
+  const taskCols = task => (task.scheduledDays || []).map(dayKeyToColIndex).filter(c => c >= 0).sort((a, b) => a - b);
+  const findTask = (proj, catId, taskId) => {
+    const cat = (proj.categories || []).find(c => c.id === catId);
+    return cat ? (cat.tasks || []).find(x => x.id === taskId) : null;
+  };
+  // overdue = last scheduled day is before today and the task is not finished (tasks waiting for the professor do not count)
+  window.isTaskOverdue = function (proj, task) {
+    if (!task || task.status === 'Approved' || task.status === 'Ready for Review') return false;
+    const cols = taskCols(task), tc = todayCol(proj);
+    return cols.length > 0 && tc !== null && cols[cols.length - 1] < tc;
+  };
+  function autoAdvance(proj, task) {
+    if (!task || task.status !== 'Not Started') return false;
+    const cols = taskCols(task), tc = todayCol(proj);
+    if (cols.length && tc !== null && cols[0] <= tc) { task.status = 'In Progress'; return true; }
+    return false;
+  }
+
+  window.toggleTaskDay = function (catId, taskId, dayKey) {
+    if (!canEditActiveProject()) return;
+    const proj = getActiveProject(getActiveStudent());
+    const task = proj ? findTask(proj, catId, taskId) : null;
+    if (!task) return;
+    if (!Array.isArray(task.scheduledDays)) task.scheduledDays = [];
+    const idx = task.scheduledDays.indexOf(dayKey);
+    if (idx >= 0) task.scheduledDays.splice(idx, 1); else task.scheduledDays.push(dayKey);
+    autoAdvance(proj, task);   // only when the date has actually arrived
+    saveStudentsToStorage();
+    renderWorkspace();
+  };
+
+  safe('autoStatus', () => {
+    const lastAuto = {};
+    const orig = renderWorkspace;
+    window.renderWorkspace = function () {
+      try {
+        if (canEditActiveProject()) {
+          const proj = getActiveProject(getActiveStudent());
+          if (proj) {
+            let changed = false;
+            (proj.categories || []).forEach(c => (c.tasks || []).forEach(tk => { if (autoAdvance(proj, tk)) changed = true; }));
+            if (changed && Date.now() - (lastAuto[proj.id] || 0) > 30000) { lastAuto[proj.id] = Date.now(); saveStudentsToStorage(); }
+          }
+        }
+      } catch (e) { console.warn('autoStatus', e); }
+      orig();
+      safe('cog', ensureWorkspaceCog);
+    };
+  });
+
+  /* ---------- to-do list: overdue first, with exclamation ---------- */
+  window.renderTodo = function (proj) {
+    const body = document.getElementById('ws-todo-body');
+    const title = document.getElementById('ws-todo-title');
+    if (!body || !title) return;
+    const tc = todayCol(proj);
+    if (tc === null) { title.textContent = t('todoTitle'); body.innerHTML = `<div class="brand-sub">${esc(t('todoNoDates'))}</div>`; return; }
+
+    const over = [], today = [], soon = [], later = [];
+    const seenOver = new Set();
+    collectTodoRuns(proj).forEach(r => {
+      const st = r.task.status;
+      if (st === 'Approved') return;
+      if (isTaskOverdue(proj, r.task)) {
+        const cols = taskCols(r.task);
+        if (r.to === cols[cols.length - 1] && !seenOver.has(r.task.id)) { seenOver.add(r.task.id); over.push(r); }
+      } else if (r.to < tc) { /* past slot, but the task still has a later slot or is with the professor */ }
+      else if (r.from <= tc) today.push(r);
+      else if (r.from <= tc + 7) soon.push(r);
+      else later.push(r);
+    });
+    [over, today, soon, later].forEach(g => g.sort((a, b) => a.from - b.from));
+
+    title.innerHTML = `${esc(t('todoTitle'))} ${today.length ? `<span class="badge mono" style="font-size:10px;padding:1px 6px">${today.length}</span>` : ''}${over.length ? ` <span class="badge badge-private mono" style="font-size:10px;padding:1px 6px;color:#fca5a5" title="${esc(t('todoOverdue'))}">${ic('alert')} ${over.length}</span>` : ''}`;
+
+    const rowHtml = (r, isOver) => {
+      const when = r.from === r.to ? fmtCol(proj, r.from) : `${fmtCol(proj, r.from)} – ${fmtCol(proj, r.to)}`;
+      const n = r.to - r.from + 1;
+      return `<div class="todo-row" onclick="openTaskModal('${r.cat.id}', '${r.task.id}')">
+        ${isOver ? `<span class="ic-alert" title="${esc(t('overdueTip'))}">${ic('alert')}</span>` : `<span class="color-dot" style="background:${esc(r.cat.color || '#6366f1')}"></span>`}
+        <span class="todo-name">${esc(getCategoryDisplayName(r.cat))} / <strong>${esc(getTaskDisplayName(r.task))}</strong></span>
+        <span class="todo-date mono">${esc(when)} · ${esc(t('scheduledDaysCount', n))}</span>
+      </div>`;
+    };
+    const group = (key, cls, items, isOver) => `<div class="todo-group ${cls}"><div class="todo-group-title">${isOver ? ic('alert') : ''} ${esc(t(key))} <span class="mono">${items.length}</span></div>${items.map(r => rowHtml(r, isOver)).join('')}</div>`;
+
+    let html = '';
+    if (over.length) html += group('todoOverdue', 'overdue', over, true);
+    html += today.length
+      ? `<div class="todo-group today">${today.map(r => rowHtml(r, false)).join('')}</div>`
+      : `<div class="brand-sub">${esc(t('todoNothingToday'))}</div>`;
+    const nMore = soon.length + later.length;
+    if (nMore) {
+      if (appState.todoMore) {
+        if (soon.length) html += group('todoSoon', 'soon', soon, false);
+        if (later.length) html += group('todoLater', 'later', later, false);
+      }
+      html += `<div><button type="button" class="btn btn-sm" onclick="toggleTodoMore()">${esc(appState.todoMore ? t('todoShowLess') : t('todoShowMore', nMore))}</button></div>`;
+    }
+    body.innerHTML = html;
+  };
+
+  /* ---------- schedule table: exclamation marks, rename, recolor ---------- */
+  function activeProj() { return getActiveProject(getActiveStudent()); }
+
+  window.renameCategory = function (catId) {
+    if (!canEditActiveProject()) return;
+    const proj = activeProj();
+    const cat = proj && proj.categories.find(c => c.id === catId);
+    if (!cat) return;
+    const v = window.prompt(t('renamePrompt'), getCategoryDisplayName(cat));
+    const name = v === null ? '' : v.trim();
+    if (!name) return;
+    cat.presetKey = ''; cat.customName = name;
+    saveStudentsToStorage(); renderWorkspace();
+  };
+
+  window.renameTask = function (catId, taskId) {
+    if (!canEditActiveProject()) return;
+    const proj = activeProj();
+    const task = proj && findTask(proj, catId, taskId);
+    if (!task) return;
+    const v = window.prompt(t('renamePrompt'), getTaskDisplayName(task));
+    const name = v === null ? '' : v.trim();
+    if (!name) return;
+    task.presetKey = ''; task.customName = name;
+    saveStudentsToStorage(); renderWorkspace();
+  };
+
+  window.pickCategoryColor = function (catId) {
+    if (!canEditActiveProject()) return;
+    const proj = activeProj();
+    const cat = proj && proj.categories.find(c => c.id === catId);
+    if (!cat) return;
+    const inp = document.createElement('input');
+    inp.type = 'color';
+    inp.value = /^#[0-9a-f]{6}$/i.test(cat.color || '') ? cat.color : '#6366f1';
+    inp.style.cssText = 'position:fixed;left:-200px;top:0;opacity:0';
+    document.body.appendChild(inp);
+    inp.addEventListener('change', () => { cat.color = inp.value; saveStudentsToStorage(); renderWorkspace(); inp.remove(); });
+    inp.addEventListener('blur', () => setTimeout(() => inp.remove(), 400));
+    inp.click();
+  };
+
+  safe('timeline', () => {
+    const orig = renderTimelineTable;
+    window.renderTimelineTable = function (proj, editable) {
+      orig(proj, editable);
+      safe('decorate', () => {
+        const table = document.getElementById('timeline-table');
+        if (!table || !proj) return;
+        const mark = `<span class="overdue-mark" title="${esc(t('overdueTip'))}">${ic('alert')}</span>`;
+        table.querySelectorAll('.merged-bar').forEach(bar => {
+          const m = (bar.getAttribute('onclick') || '').match(/openTaskModal\('([^']+)',\s*'([^']+)'\)/);
+          const task = m && findTask(proj, m[1], m[2]);
+          if (task && isTaskOverdue(proj, task)) {
+            bar.classList.add('overdue');
+            const ttl = bar.querySelector('.merged-bar-title');
+            if (ttl) ttl.insertAdjacentHTML('afterbegin', mark);
+          }
+        });
+        table.querySelectorAll('.task-row .sticky-col button[onclick^="openTaskModal"]').forEach(b => {
+          const m = b.getAttribute('onclick').match(/openTaskModal\('([^']+)',\s*'([^']+)'\)/);
+          const task = m && findTask(proj, m[1], m[2]);
+          if (task && isTaskOverdue(proj, task)) b.insertAdjacentHTML('afterbegin', mark);
+        });
+        if (!editable) return;
+        const pencil = fn => `<button type="button" class="btn-icon btn-edit" title="${esc(t('renameTitle'))}" onclick="${fn}">${ic('pencil')}</button>`;
+        table.querySelectorAll('.task-row button[onclick^="deleteTask("]').forEach(b => {
+          const m = b.getAttribute('onclick').match(/deleteTask\('([^']+)',\s*'([^']+)'\)/);
+          if (m) b.insertAdjacentHTML('beforebegin', pencil(`renameTask('${m[1]}','${m[2]}')`));
+        });
+        table.querySelectorAll('.cat-row button[onclick^="deleteCategory("]').forEach(b => {
+          const m = b.getAttribute('onclick').match(/deleteCategory\('([^']+)'\)/);
+          if (!m) return;
+          b.insertAdjacentHTML('beforebegin', pencil(`renameCategory('${m[1]}')`));
+          const dot = b.closest('tr').querySelector('.color-dot');
+          if (dot) { dot.classList.add('pick'); dot.title = t('colorTitle'); dot.setAttribute('onclick', `pickCategoryColor('${m[1]}')`); }
+        });
+      });
+    };
+  });
+
+  /* ---------- task window: "Zakazani dani" as a calendar icon next to the X ---------- */
+  safe('taskModal', () => {
+    const orig = openTaskModal;
+    window.openTaskModal = function (catId, taskId) {
+      orig(catId, taskId);
+      safe('days-in-header', () => {
+        const fold = document.querySelector('#td-body details.fold');
+        const header = document.querySelector('#task-detail-modal .modal-header');
+        if (!fold || !header) return;
+        const proj = activeProj();
+        const task = proj && findTask(proj, catId, taskId);
+        const n = task ? (task.scheduledDays || []).filter(dk => dayKeyToColIndex(dk) >= 0).length : 0;
+
+        let btn = document.getElementById('td-cal-btn');
+        let pop = document.getElementById('td-days-pop');
+        if (!btn) {
+          const closeBtn = header.querySelector(':scope > button');
+          btn = document.createElement('button');
+          btn.type = 'button'; btn.id = 'td-cal-btn'; btn.className = 'btn btn-sm';
+          btn.addEventListener('click', e => {
+            e.stopPropagation();
+            taskDaysOpen = !taskDaysOpen;
+            document.getElementById('td-days-pop').classList.toggle('hidden', !taskDaysOpen);
+          });
+          header.insertBefore(btn, closeBtn);
+          pop = document.createElement('div');
+          pop.id = 'td-days-pop';
+          header.appendChild(pop);
+          if (closeBtn) closeBtn.style.marginLeft = '0';
+          header.style.alignItems = 'center';
+        }
+        btn.title = t('daysTip');
+        btn.innerHTML = `${ic('calendar')}<span class="badge mono" style="font-size:10px;padding:1px 6px">${n}</span>`;
+        pop.innerHTML = `<div class="field-label" style="margin:0 0 8px">${esc(t('daysSectionLbl'))}</div>`;
+        Array.from(fold.children).forEach(ch => { if (ch.tagName !== 'SUMMARY') pop.appendChild(ch); });
+        fold.remove();
+        pop.classList.toggle('hidden', !taskDaysOpen);
+      });
+    };
+    document.addEventListener('click', e => {
+      const pop = document.getElementById('td-days-pop');
+      if (pop && taskDaysOpen && !pop.contains(e.target) && !e.target.closest('#td-cal-btn') && !e.target.closest('#td-days-pop')) {
+        taskDaysOpen = false; pop.classList.add('hidden');
+      }
+    });
+  });
+
+  /* ---------- students: archived projects can always be restored ---------- */
+  window.restoreProject = function (id) {
+    const stu = appState.currentUser;
+    const p = stu && (stu.projects || []).find(x => x.id === id);
+    if (!p) return;
+    if (p.archivedByProf) { showToast(t('archivedByProfToast')); return; }
+    p.archivedByStudent = false;
+    appState.activeProjectId = id;
+    saveStudentsToStorage();
+    showToast(t('unarchivedToast'));
+    renderAll();
+  };
+
+  safe('projects', () => {
+    const orig = renderProjectsScreen;
+    window.renderProjectsScreen = function () {
+      orig();
+      safe('restore', () => {
+        const stu = appState.currentUser;
+        const grid = document.getElementById('projects-grid');
+        const archived = ((stu && stu.projects) || []).filter(p => p.archivedByStudent || p.archivedByProf);
+        if (!archived.length || !grid) return;
+        // original returns early when every project is archived -> the "show archived" button was never drawn
+        if (!grid.querySelector('[onclick="toggleShowArchived()"]')) {
+          grid.insertAdjacentHTML('beforeend', `<div style="grid-column:1/-1"><button type="button" class="btn btn-sm" onclick="toggleShowArchived()">${esc(appState.showArchived ? t('hideArchived') : t('showArchived', archived.length))}</button></div>`);
+        }
+        archived.forEach(p => {
+          if (p.archivedByProf) return;
+          const open = grid.querySelector(`button[onclick="openProjectWorkspace('${p.id}')"]`);
+          if (open && !open.parentNode.querySelector('.restore-btn')) {
+            open.insertAdjacentHTML('beforebegin', `<button type="button" class="btn btn-sm restore-btn" style="margin-right:6px" onclick="restoreProject('${p.id}')">${esc(t('unarchiveBtn'))}</button>`);
+          }
+        });
+      });
+    };
+  });
+
+  /* ---------- professor: archive lives in a cog menu ---------- */
+  window.profProjectCardHtml = function (stu, rawProj) {
+    const proj = normalizeProject(rawProj);
+    const stats = computeProgressStats(proj);
+    const finalGrade = (proj.grades && proj.grades.final) ? proj.grades.final : '—';
+    const archived = isArchivedFor(proj, 'professor');
+    const corner = (proj.archivedByStudent && !proj.archivedByProf)
+      ? `<span class="badge tile-cog">${esc(t('archivedByStudentLbl'))}</span>`
+      : `<details class="dots tile-cog"><summary class="btn btn-sm" title="${esc(t('projectSettings'))}">${ic('gear')}</summary><div class="dots-menu"><button type="button" class="neutral" onclick="profToggleArchive('${stu.id}', '${proj.id}')">${esc(proj.archivedByProf ? t('unarchiveBtn') : t('archiveBtn'))}</button></div></details>`;
+    return `
+      <div class="stu-tile ${archived ? 'is-archived' : ''}">
+        <div class="stu-tile-head">
+          <div class="stu-avatar">${esc(stuInitials(stu))}</div>
+          <div class="stu-tile-id">
+            <div class="stu-name" title="${esc(stu.name)}">${esc(stu.name)}</div>
+            <div class="brand-sub mono">${esc(stu.indexId)}</div>
+          </div>
+          ${corner}
+        </div>
+        <div class="stu-proj" title="${esc(proj.name)}">${esc(proj.name)}</div>
+        <div>
+          <div class="progress-track" style="margin-top:0">
+            <div class="progress-fill-approved" style="width:${stats.approvedPct}%"></div>
+            <div class="progress-fill-review" style="width:${stats.reviewPct}%"></div>
+          </div>
+          <div class="stu-tile-meta">
+            <span class="mono" style="color:#86efac">${stats.approvedPct}%</span>
+            ${stats.review > 0 ? `<span class="badge badge-review" title="${esc(t('waitingBadge', stats.review))}">${ic('hourglass')} ${stats.review}</span>` : ''}
+            <span class="mono" style="margin-left:auto" title="${esc(t('gradeLbl'))}">${esc(finalGrade)}</span>
+          </div>
+        </div>
+        <div class="stu-tile-actions">
+          <button type="button" class="btn btn-primary btn-sm" onclick="inspectStudentProject('${stu.id}', '${proj.id}')">${esc(t('inspectStudentBtn'))}</button>
+        </div>
+      </div>`;
+  };
+
+  // inside a project the professor's archive button is also tucked into a cog
+  function ensureWorkspaceCog() {
+    const btn = document.getElementById('ws-archive-btn');
+    if (!btn) return;
+    let cog = document.getElementById('ws-cog');
+    if (appState.userType === 'professor') {
+      if (!cog) {
+        cog = document.createElement('details');
+        cog.className = 'dots'; cog.id = 'ws-cog';
+        cog.innerHTML = `<summary class="btn btn-sm">${ic('gear')}</summary><div class="dots-menu"></div>`;
+        btn.parentNode.insertBefore(cog, btn);
+        cog.querySelector('.dots-menu').appendChild(btn);
+        btn.classList.add('neutral');
+      }
+      cog.querySelector('summary').title = t('projectSettings');
+    } else if (cog) {
+      cog.parentNode.insertBefore(btn, cog);
+      btn.classList.remove('neutral');
+      cog.remove();
+    }
+  }
+
+  /* ---------- private projects: professors are not told ---------- */
+  window.notifyVisibilityChange = function (stu, proj) {
+    if (!db || !proj.isPublic) return;   // going private is silent
+    db.collection('notifs').add({
+      type: 'visibility', studentId: stu.id, studentName: stu.name || '', studentIndex: stu.indexId || '',
+      studentYear: Number(stu.studyYear) || 1, projectId: proj.id, projectName: proj.name || '',
+      isPublic: true, ts: Date.now(), readBy: {}
+    }).catch(err => console.warn('visibility notif', err));
+  };
+
+  window.collectVisNotifs = function (profId, studentList) {
+    const allowed = new Set((studentList || studentsData).map(s => s.id));
+    const latest = {};
+    visNotifs.forEach(n => {
+      if (n.type !== 'visibility' || !allowed.has(n.studentId) || latest[n.projectId]) return;
+      latest[n.projectId] = n;
+    });
+    // old "went private" notices are hidden too
+    return Object.values(latest).filter(n => n.isPublic && !(n.readBy && n.readBy[profId]));
+  };
+
+  /* ---------- first-entry instructions ---------- */
+  const HELP = {
+    sr: {
+      student: [
+        ['Napravite projekat', 'Na početnoj kliknite „+ Napravi projekat”. Aplikacija na vašem Google Drive-u pravi folder, podfolder za fajlove i Google tabelu rasporeda. Ako se pojavi Google prozor, dozvolite pristup.'],
+        ['Raspored', 'Kliknite prazno polje u redu zadatka da zakažete dan. Uzastopni dani se spajaju u traku, a klik na traku otvara zadatak. Strelicom sklapate faze i kategorije, olovkom ih preimenujete, a klik na krug pored kategorije menja boju.'],
+        ['Zadatak', 'U prozoru zadatka menjate status, dodajete slike, video i Google Doc linkove i postavljate pitanja profesoru. Ikona kalendara pored X prikazuje zakazane dane i omogućava da ih obrišete.'],
+        ['Statusi i rokovi', '„Nije započeto” postaje „U toku” kad stigne datum zadatka. Ako rok prođe, a zadatak nije gotov, dobija znak uzvika i prvi je na To do listi. Kad završite, postavite „Čeka se pregled”, a profesor ga odobrava.'],
+        ['Privatnost i arhiva', '„Privatno” sakriva projekat od profesora, bez ikakvog obaveštenja. Arhivirane projekte uvek možete vratiti preko „Prikaži arhivirane”.'],
+        ['Nalog', 'Jezik i promena lozinke su pod dugmetom Nalog. Posle osvežavanja stranice Google Drive se povezuje prvim klikom bilo gde.']
+      ],
+      professor: [
+        ['Za pregled', 'Zvono i kartica na vrhu prikazuju zadatke koji čekaju odobrenje i pitanja studenata, grupisano po godinama.'],
+        ['Studenti po godinama', 'Izaberite godinu, pa „Pregledaj projekat”. Privatne projekte ne vidite i ne dobijate obaveštenje o njima.'],
+        ['Ocenjivanje', '„Ocena i komentar” upisuje ocene faza i konačnu ocenu. Ocenu kategorije upisujete klikom na oznaku „Ocena” pored kategorije.'],
+        ['Arhiva', 'Arhiviranje je u zupčaniku na svakom projektu, da se ne pritisne slučajno. Arhiviran projekat nestaje iz vašeg pregleda.'],
+        ['Nalog', 'Jezik i promena lozinke su pod dugmetom Nalog. Ovo uputstvo možete ponovo otvoriti dugmetom sa znakom pitanja.']
+      ]
+    },
+    en: {
+      student: [
+        ['Create a project', 'On the home screen click "+ New Project". The app creates a folder, a files subfolder and a schedule Google Sheet in your Google Drive. If a Google window appears, allow access.'],
+        ['The schedule', 'Click an empty cell in a task row to schedule a day. Consecutive days merge into a bar; clicking the bar opens the task. Use the arrow to fold phases and categories, the pencil to rename them, and the colored circle to change a category color.'],
+        ['A task', 'In the task window you change its status, add images, video and Google Doc links, and ask the professor questions. The calendar icon next to the X shows the scheduled days and lets you remove them.'],
+        ['Status and deadlines', '"Not Started" becomes "In Progress" when the task\'s date arrives. If the date passes and the task is not done it gets an exclamation mark and goes first on the To do list. When you finish, set "Waiting for Approval" and the professor approves it.'],
+        ['Privacy and archive', '"Private" hides the project from professors, with no notice to them. You can always restore archived projects with "Show archived".'],
+        ['Account', 'Language and password change are under the Account button. After a page refresh Google Drive reconnects on your first click anywhere.']
+      ],
+      professor: [
+        ['To review', 'The bell and the card at the top list tasks waiting for approval and student questions, grouped by study year.'],
+        ['Students by year', 'Pick a year, then "Inspect Project". You do not see private projects and get no notice about them.'],
+        ['Grading', '"Grade & Note" sets the phase grades and the final grade. A category grade is set by clicking the "Grade" tag next to the category.'],
+        ['Archive', 'Archiving is in the cog on each project so it cannot be pressed by accident. An archived project disappears from your view.'],
+        ['Account', 'Language and password change are under the Account button. You can reopen this guide with the question-mark button.']
+      ]
+    }
+  };
+  const helpShown = {};
+  const helpKey = () => 'apw_help_seen_' + (appState.currentUser ? appState.currentUser.id : '');
+
+  window.openHelp = function () {
+    let el = document.getElementById('help-modal');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'help-modal'; el.className = 'modal-backdrop hidden';
+      el.innerHTML = `<div class="modal-box" style="max-width:560px">
+        <div class="modal-header"><h3 id="help-title" style="margin:0;font-size:16px;font-weight:600"></h3>
+          <button type="button" class="btn btn-sm" onclick="closeHelp()">✕</button></div>
+        <div id="help-body"></div>
+        <div style="display:flex;justify-content:flex-end;margin-top:14px"><button type="button" id="help-ok" class="btn btn-primary" onclick="closeHelp()"></button></div>
+      </div>`;
+      document.body.appendChild(el);
+    }
+    const role = appState.userType === 'professor' ? 'professor' : 'student';
+    const steps = (HELP[currentLang] || HELP.sr)[role];
+    document.getElementById('help-title').textContent = t(role === 'professor' ? 'helpTitleProf' : 'helpTitleStudent');
+    document.getElementById('help-ok').textContent = t('helpGotIt');
+    document.getElementById('help-body').innerHTML = steps.map((s, i) =>
+      `<div class="help-step"><div class="help-num">${i + 1}</div><div><strong>${esc(s[0])}</strong><span class="txt">${esc(s[1])}</span></div></div>`).join('');
+    el.classList.remove('hidden');
+    try { localStorage.setItem(helpKey(), '1'); } catch (e) { /* ignore */ }
+  };
+  window.closeHelp = function () { const el = document.getElementById('help-modal'); if (el) el.classList.add('hidden'); };
+
+  safe('help', () => {
+    const orig = renderAll;
+    window.renderAll = function () {
+      orig();
+      safe('help-ui', () => {
+        const bar = document.querySelector('#main-topbar .topbar-right');
+        if (bar && !document.getElementById('help-btn')) {
+          const b = document.createElement('button');
+          b.type = 'button'; b.id = 'help-btn'; b.className = 'btn btn-sm';
+          b.addEventListener('click', () => openHelp());
+          const acc = document.getElementById('account-btn');
+          bar.insertBefore(b, acc || null);
+        }
+        const hb = document.getElementById('help-btn');
+        if (hb) { hb.innerHTML = ic('question'); hb.title = t('helpBtn'); }
+        if (!appState.userType || !appState.currentUser || appState.booting || appState.driveOnboarding) return;
+        const uid = appState.currentUser.id;
+        if (helpShown[uid]) return;
+        let seen = false;
+        try { seen = Boolean(localStorage.getItem(helpKey())); } catch (e) { /* ignore */ }
+        helpShown[uid] = true;
+        if (!seen) openHelp();
+      });
+    };
+  });
+})();
