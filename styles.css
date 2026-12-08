@@ -1013,3 +1013,19 @@ details.dots > summary:hover, details.dots[open] > summary { background: var(--b
 
 /* ---- privacy notices: present, never pushy ---- */
 .vis-silent { opacity: .6; }
+
+
+/* ---- task window: calendar + X stacked ---- */
+#task-detail-modal .modal-header { position: relative; }
+.td-head-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex-shrink: 0; }
+#td-days-pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; width: min(360px, 100%); background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); box-shadow: 0 8px 20px rgba(0,0,0,.5); padding: 12px; }
+#td-days-pop.hidden { display: none; }
+
+/* ---- cog menus (project settings, task row) ---- */
+.dots-menu { min-width: 190px; }
+.dots-menu .btn { width: 100%; justify-content: flex-start; background: none; border: 0; box-shadow: none; text-align: left; padding: 6px 8px; font-size: 12px; }
+.dots-menu button.neutral { color: var(--text-primary); }
+.dots-menu button.neutral:hover { background: var(--bg-elevated); }
+.dots-menu .btn:disabled { opacity: .5; cursor: default; }
+details.row-cog > summary.btn-icon { padding: 0; }
+details.row-cog > summary.btn-icon .ic { width: 13px; height: 13px; }

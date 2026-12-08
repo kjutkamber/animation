@@ -13,7 +13,7 @@
       appId: '1:52102812827:web:0a1436e5981424d7e9e23e'
     };
     const GOOGLE_CLIENT_ID = '52102812827-ri8ms7jsbf80jl2acj6b7ujr49cuus7a.apps.googleusercontent.com';
-    const GOOGLE_SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/spreadsheets https://www.googleapis.com/auth/userinfo.email';
+    const GOOGLE_SCOPES = 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email';
 
     // TEMPORARY: client-side admin gate for the Settings screen. Move to the backend
     // (custom claim / Cloud Function) before real use — anyone can read these values here.
@@ -1082,11 +1082,12 @@ service cloud.firestore {
 
     async function syncSheetNow(proj) {
       if (!proj || !proj.driveSheetId) return;
-      const base = `https://sheets.googleapis.com/v4/spreadsheets/${proj.driveSheetId}/values`;
-      await driveFetch(`${base}/A1:ZZ1000:clear`, { method: 'POST', headers: JSON_HDR, body: '{}' });
-      await driveFetch(`${base}/A1?valueInputOption=RAW`, {
-        method: 'PUT', headers: JSON_HDR,
-        body: JSON.stringify({ range: 'A1', majorDimension: 'ROWS', values: buildSheetValues(proj) })
+      // Drive API only (scope drive.file): uploading CSV over a Google Sheet replaces its content
+      const csv = buildSheetValues(proj)
+        .map(r => r.map(v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"').join(','))
+        .join('\r\n');
+      await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${proj.driveSheetId}?uploadType=media&fields=id`, {
+        method: 'PATCH', headers: { 'Content-Type': 'text/csv; charset=UTF-8' }, body: csv
       });
     }
 
@@ -1381,7 +1382,6 @@ service cloud.firestore {
 
       // Workspace labels
       document.getElementById('ws-back-prof-btn').textContent = t('backToYearBtn');
-      document.getElementById('ws-back-projects-btn').textContent = t('myProjectsBtn');
       document.getElementById('ws-add-week-btn').textContent = t('addWeekBtn');
       document.getElementById('ws-grade-btn').textContent = t('gradeActionBtn');
       document.getElementById('ws-progress-label').textContent = t('approvedProgressLbl');
@@ -2014,7 +2014,6 @@ service cloud.firestore {
       const editBtn = document.getElementById('ws-edit-project-btn');
       editBtn.classList.toggle('hidden', !editable);
       editBtn.textContent = t('editProjectBtn');
-      document.getElementById('ws-back-projects-btn').classList.toggle('hidden', !editable);
       document.getElementById('ws-back-prof-btn').classList.toggle('hidden', !isProf);
       document.getElementById('ws-grade-btn').classList.toggle('hidden', !isProf);
 
@@ -2778,7 +2777,7 @@ service cloud.firestore {
       };
 
       const showReviewer = task.status === 'Ready for Review' || Boolean(task.reviewerProfId);
-      const selectedReviewer = task.reviewerProfId || (PROFESSORS[0] ? PROFESSORS[0].id : '');
+      const selectedReviewer = task.reviewerProfId || '';
       const mediaList = task.media || [];
 
       const composeHtml = isProf
@@ -2804,6 +2803,7 @@ service cloud.firestore {
           <div class="field-group ${showReviewer ? '' : 'hidden'}">
             <label class="field-label">${escapeHtml(t('reviewerLbl'))}</label>
             <select class="select" onchange="changeTaskReviewer('${cat.id}', '${task.id}', this.value)">
+              <option value="" ${selectedReviewer ? '' : 'selected'}></option>
               ${PROFESSORS.map(p => `<option value="${p.id}" ${selectedReviewer === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('')}
             </select>
           </div>
@@ -2919,9 +2919,6 @@ service cloud.firestore {
 
       task.status = newStatus;
       if (newStatus === 'Approved' && appState.userType === 'professor') task.approvedNotif = { ts: Date.now(), seen: false };
-      if (newStatus === 'Ready for Review' && !task.reviewerProfId) {
-        task.reviewerProfId = PROFESSORS[0] ? PROFESSORS[0].id : '';
-      }
       saveStudentsToStorage();
       renderWorkspace();
       if (appState.userType === 'professor') renderProfessorDashboard();
@@ -4419,7 +4416,8 @@ service cloud.firestore {
         const pencil = fn => `<button type="button" class="btn-icon btn-edit" title="${esc(t('renameTitle'))}" onclick="${fn}">${ic('pencil')}</button>`;
         table.querySelectorAll('.task-row button[onclick^="deleteTask("]').forEach(b => {
           const m = b.getAttribute('onclick').match(/deleteTask\('([^']+)',\s*'([^']+)'\)/);
-          if (m) b.insertAdjacentHTML('beforebegin', pencil(`renameTask('${m[1]}','${m[2]}')`));
+          if (!m) return;
+          b.outerHTML = `<details class="dots row-cog"><summary class="btn-icon" title="${esc(t('projectSettings'))}">${ic('gear')}</summary><div class="dots-menu"><button type="button" class="neutral" onclick="renameTask('${m[1]}','${m[2]}')">${esc(t('renameTitle'))}</button><button type="button" onclick="deleteTask('${m[1]}','${m[2]}')">${esc(t('delTaskTitle'))}</button></div></details>`;
         });
         table.querySelectorAll('.cat-row button[onclick^="deleteCategory("]').forEach(b => {
           const m = b.getAttribute('onclick').match(/deleteCategory\('([^']+)'\)/);
@@ -4456,12 +4454,15 @@ service cloud.firestore {
             taskDaysOpen = !taskDaysOpen;
             document.getElementById('td-days-pop').classList.toggle('hidden', !taskDaysOpen);
           });
-          header.insertBefore(btn, closeBtn);
+          const col = document.createElement('div');
+          col.id = 'td-head-actions'; col.className = 'td-head-actions';
+          header.insertBefore(col, closeBtn);
+          col.appendChild(btn);
+          if (closeBtn) col.appendChild(closeBtn);
           pop = document.createElement('div');
           pop.id = 'td-days-pop';
           header.appendChild(pop);
           if (closeBtn) closeBtn.style.marginLeft = '0';
-          header.style.alignItems = 'center';
         }
         btn.title = t('daysTip');
         btn.innerHTML = `${ic('calendar')}<span class="badge mono" style="font-size:10px;padding:1px 6px">${n}</span>`;
@@ -4553,27 +4554,45 @@ service cloud.firestore {
       </div>`;
   };
 
-  // inside a project the professor's archive button is also tucked into a cog
+  // project settings: edit project, public/private and archive all live in one cog
   function ensureWorkspaceCog() {
-    const btn = document.getElementById('ws-archive-btn');
-    if (!btn) return;
+    const archive = document.getElementById('ws-archive-btn');
+    if (!archive) return;
     let cog = document.getElementById('ws-cog');
-    if (appState.userType === 'professor') {
-      if (!cog) {
-        cog = document.createElement('details');
-        cog.className = 'dots'; cog.id = 'ws-cog';
-        cog.innerHTML = `<summary class="btn btn-sm">${ic('gear')}</summary><div class="dots-menu"></div>`;
-        btn.parentNode.insertBefore(cog, btn);
-        cog.querySelector('.dots-menu').appendChild(btn);
-        btn.classList.add('neutral');
-      }
-      cog.querySelector('summary').title = t('projectSettings');
-    } else if (cog) {
-      cog.parentNode.insertBefore(btn, cog);
-      btn.classList.remove('neutral');
-      cog.remove();
+    if (!cog) {
+      cog = document.createElement('details');
+      cog.className = 'dots'; cog.id = 'ws-cog';
+      cog.innerHTML = '<summary class="btn btn-sm"></summary><div class="dots-menu"></div>';
+      archive.parentNode.insertBefore(cog, archive);
+      const menu = cog.querySelector('.dots-menu');
+      ['ws-edit-project-btn', 'ws-visibility-toggle', 'ws-archive-btn'].forEach(id => {
+        const b = document.getElementById(id);
+        if (b) { b.classList.add('neutral'); menu.appendChild(b); }
+      });
+      menu.addEventListener('click', e => { if (e.target.closest('button')) cog.open = false; });
+      document.addEventListener('click', e => { if (cog.open && !cog.contains(e.target)) cog.open = false; });
     }
+    cog.querySelector('summary').innerHTML = ic('gear') + ' ' + esc(t('projectSettings'));
   }
+
+  // row cog menus are position:fixed so the scrolling schedule never clips them
+  safe('rowCog', () => {
+    const closeAll = except => document.querySelectorAll('details.row-cog[open]').forEach(d => { if (d !== except) d.open = false; });
+    document.addEventListener('toggle', e => {
+      const d = e.target;
+      if (!d || !d.classList || !d.classList.contains('row-cog') || !d.open) return;
+      closeAll(d);
+      const r = d.querySelector('summary').getBoundingClientRect();
+      const m = d.querySelector('.dots-menu');
+      m.style.position = 'fixed'; m.style.right = 'auto';
+      m.style.top = (r.bottom + 4) + 'px'; m.style.left = Math.max(8, r.left - 120) + 'px';
+    }, true);
+    document.addEventListener('click', e => {
+      if (e.target.closest('.row-cog .dots-menu button')) { closeAll(null); return; }
+      document.querySelectorAll('details.row-cog[open]').forEach(d => { if (!d.contains(e.target)) d.open = false; });
+    });
+    window.addEventListener('scroll', () => closeAll(null), true);
+  });
 
   /* ---------- private projects: professors are not told ---------- */
   window.notifyVisibilityChange = function (stu, proj) {
@@ -4595,94 +4614,4 @@ service cloud.firestore {
     // old "went private" notices are hidden too
     return Object.values(latest).filter(n => n.isPublic && !(n.readBy && n.readBy[profId]));
   };
-
-  /* ---------- first-entry instructions ---------- */
-  const HELP = {
-    sr: {
-      student: [
-        ['Napravite projekat', 'Na početnoj kliknite „+ Napravi projekat”. Aplikacija na vašem Google Drive-u pravi folder, podfolder za fajlove i Google tabelu rasporeda. Ako se pojavi Google prozor, dozvolite pristup.'],
-        ['Raspored', 'Kliknite prazno polje u redu zadatka da zakažete dan. Uzastopni dani se spajaju u traku, a klik na traku otvara zadatak. Strelicom sklapate faze i kategorije, olovkom ih preimenujete, a klik na krug pored kategorije menja boju.'],
-        ['Zadatak', 'U prozoru zadatka menjate status, dodajete slike, video i Google Doc linkove i postavljate pitanja profesoru. Ikona kalendara pored X prikazuje zakazane dane i omogućava da ih obrišete.'],
-        ['Statusi i rokovi', '„Nije započeto” postaje „U toku” kad stigne datum zadatka. Ako rok prođe, a zadatak nije gotov, dobija znak uzvika i prvi je na To do listi. Kad završite, postavite „Čeka se pregled”, a profesor ga odobrava.'],
-        ['Privatnost i arhiva', '„Privatno” sakriva projekat od profesora, bez ikakvog obaveštenja. Arhivirane projekte uvek možete vratiti preko „Prikaži arhivirane”.'],
-        ['Nalog', 'Jezik i promena lozinke su pod dugmetom Nalog. Posle osvežavanja stranice Google Drive se povezuje prvim klikom bilo gde.']
-      ],
-      professor: [
-        ['Za pregled', 'Zvono i kartica na vrhu prikazuju zadatke koji čekaju odobrenje i pitanja studenata, grupisano po godinama.'],
-        ['Studenti po godinama', 'Izaberite godinu, pa „Pregledaj projekat”. Privatne projekte ne vidite i ne dobijate obaveštenje o njima.'],
-        ['Ocenjivanje', '„Ocena i komentar” upisuje ocene faza i konačnu ocenu. Ocenu kategorije upisujete klikom na oznaku „Ocena” pored kategorije.'],
-        ['Arhiva', 'Arhiviranje je u zupčaniku na svakom projektu, da se ne pritisne slučajno. Arhiviran projekat nestaje iz vašeg pregleda.'],
-        ['Nalog', 'Jezik i promena lozinke su pod dugmetom Nalog. Ovo uputstvo možete ponovo otvoriti dugmetom sa znakom pitanja.']
-      ]
-    },
-    en: {
-      student: [
-        ['Create a project', 'On the home screen click "+ New Project". The app creates a folder, a files subfolder and a schedule Google Sheet in your Google Drive. If a Google window appears, allow access.'],
-        ['The schedule', 'Click an empty cell in a task row to schedule a day. Consecutive days merge into a bar; clicking the bar opens the task. Use the arrow to fold phases and categories, the pencil to rename them, and the colored circle to change a category color.'],
-        ['A task', 'In the task window you change its status, add images, video and Google Doc links, and ask the professor questions. The calendar icon next to the X shows the scheduled days and lets you remove them.'],
-        ['Status and deadlines', '"Not Started" becomes "In Progress" when the task\'s date arrives. If the date passes and the task is not done it gets an exclamation mark and goes first on the To do list. When you finish, set "Waiting for Approval" and the professor approves it.'],
-        ['Privacy and archive', '"Private" hides the project from professors, with no notice to them. You can always restore archived projects with "Show archived".'],
-        ['Account', 'Language and password change are under the Account button. After a page refresh Google Drive reconnects on your first click anywhere.']
-      ],
-      professor: [
-        ['To review', 'The bell and the card at the top list tasks waiting for approval and student questions, grouped by study year.'],
-        ['Students by year', 'Pick a year, then "Inspect Project". You do not see private projects and get no notice about them.'],
-        ['Grading', '"Grade & Note" sets the phase grades and the final grade. A category grade is set by clicking the "Grade" tag next to the category.'],
-        ['Archive', 'Archiving is in the cog on each project so it cannot be pressed by accident. An archived project disappears from your view.'],
-        ['Account', 'Language and password change are under the Account button. You can reopen this guide with the question-mark button.']
-      ]
-    }
-  };
-  const helpShown = {};
-  const helpKey = () => 'apw_help_seen_' + (appState.currentUser ? appState.currentUser.id : '');
-
-  window.openHelp = function () {
-    let el = document.getElementById('help-modal');
-    if (!el) {
-      el = document.createElement('div');
-      el.id = 'help-modal'; el.className = 'modal-backdrop hidden';
-      el.innerHTML = `<div class="modal-box" style="max-width:560px">
-        <div class="modal-header"><h3 id="help-title" style="margin:0;font-size:16px;font-weight:600"></h3>
-          <button type="button" class="btn btn-sm" onclick="closeHelp()">✕</button></div>
-        <div id="help-body"></div>
-        <div style="display:flex;justify-content:flex-end;margin-top:14px"><button type="button" id="help-ok" class="btn btn-primary" onclick="closeHelp()"></button></div>
-      </div>`;
-      document.body.appendChild(el);
-    }
-    const role = appState.userType === 'professor' ? 'professor' : 'student';
-    const steps = (HELP[currentLang] || HELP.sr)[role];
-    document.getElementById('help-title').textContent = t(role === 'professor' ? 'helpTitleProf' : 'helpTitleStudent');
-    document.getElementById('help-ok').textContent = t('helpGotIt');
-    document.getElementById('help-body').innerHTML = steps.map((s, i) =>
-      `<div class="help-step"><div class="help-num">${i + 1}</div><div><strong>${esc(s[0])}</strong><span class="txt">${esc(s[1])}</span></div></div>`).join('');
-    el.classList.remove('hidden');
-    try { localStorage.setItem(helpKey(), '1'); } catch (e) { /* ignore */ }
-  };
-  window.closeHelp = function () { const el = document.getElementById('help-modal'); if (el) el.classList.add('hidden'); };
-
-  safe('help', () => {
-    const orig = renderAll;
-    window.renderAll = function () {
-      orig();
-      safe('help-ui', () => {
-        const bar = document.querySelector('#main-topbar .topbar-right');
-        if (bar && !document.getElementById('help-btn')) {
-          const b = document.createElement('button');
-          b.type = 'button'; b.id = 'help-btn'; b.className = 'btn btn-sm';
-          b.addEventListener('click', () => openHelp());
-          const acc = document.getElementById('account-btn');
-          bar.insertBefore(b, acc || null);
-        }
-        const hb = document.getElementById('help-btn');
-        if (hb) { hb.innerHTML = ic('question'); hb.title = t('helpBtn'); }
-        if (!appState.userType || !appState.currentUser || appState.booting || appState.driveOnboarding) return;
-        const uid = appState.currentUser.id;
-        if (helpShown[uid]) return;
-        let seen = false;
-        try { seen = Boolean(localStorage.getItem(helpKey())); } catch (e) { /* ignore */ }
-        helpShown[uid] = true;
-        if (!seen) openHelp();
-      });
-    };
-  });
 })();
